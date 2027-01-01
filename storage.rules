@@ -1,0 +1,60 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdjuster() {
+      return isSignedIn() && (
+        request.auth.token.role == 'adjuster' ||
+        request.auth.token.adjuster == true
+      );
+    }
+
+    function isAllowedImage() {
+      return request.resource.contentType.matches('image/(jpeg|png|webp|heic)');
+    }
+
+    function isAllowedDocOrImage() {
+      return isAllowedImage() || request.resource.contentType == 'application/pdf';
+    }
+
+    // Profile avatars
+    match /users/{uid}/profile/{fileName} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isAdjuster());
+      allow write: if isSignedIn() && request.auth.uid == uid && isAllowedImage() && request.resource.size < 5 * 1024 * 1024;
+    }
+
+    // Baseline vehicle Digital Twin photos
+    match /users/{uid}/vehicles/{vehicleId}/{fileName} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isAdjuster());
+      allow create, update: if isSignedIn() && request.auth.uid == uid && isAllowedImage() && request.resource.size < 10 * 1024 * 1024;
+    }
+
+    // KYC & vehicle document vault
+    match /users/{uid}/documents/{docId}/{fileName} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isAdjuster());
+      allow create, update: if isSignedIn() && request.auth.uid == uid && isAllowedDocOrImage() && request.resource.size < 20 * 1024 * 1024;
+      allow delete: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Immutable claim evidence images (also scoped under users/{uid}/claims/...)
+    match /users/{uid}/claims/{claimId}/{fileName} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isAdjuster());
+      allow create: if isSignedIn() && request.auth.uid == uid && isAllowedImage() && request.resource.size < 10 * 1024 * 1024;
+      allow update, delete: if false;
+    }
+
+    // Draft uploads (owner-only)
+    match /users/{uid}/drafts/{draftId}/{fileName} {
+      allow read, delete: if isSignedIn() && request.auth.uid == uid;
+      allow create, update: if isSignedIn() && request.auth.uid == uid && isAllowedDocOrImage() && request.resource.size < 10 * 1024 * 1024;
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

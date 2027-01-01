@@ -1,0 +1,208 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --bg-canvas: #faf8f3;
+    --bg-panel: #ffffff;
+    --bg-surface: #fcfaf5;
+    --border-subtle: #e9e0cc;
+    --border-strong: #d8c7a0;
+    --text-primary: #171411;
+    --text-secondary: #5c5346;
+    --accent-gold: #b88a3b;
+  }
+
+  .dark {
+    --bg-canvas: #0d0b09;
+    --bg-panel: #14110e;
+    --bg-surface: #1b1713;
+    --border-subtle: rgba(214, 177, 98, 0.16);
+    --border-strong: rgba(214, 177, 98, 0.34);
+    --text-primary: #faf5e8;
+    --text-secondary: #bfb29a;
+    --accent-gold: #d6b162;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, sans-serif;
+    background-image:
+      radial-gradient(circle at 12% 4%, rgba(214, 177, 98, 0.08), transparent 36%),
+      radial-gradient(circle at 88% 92%, rgba(184, 138, 59, 0.06), transparent 40%);
+  }
+
+  .dark body {
+    background-image:
+      radial-gradient(circle at 15% 0%, rgba(214, 177, 98, 0.09), transparent 38%),
+      radial-gradient(circle at 90% 95%, rgba(154, 111, 38, 0.07), transparent 40%);
+  }
+}
+
+/* Signature luxury white & champagne gold card framework */
+.panel-card {
+  position: relative;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 1px 2px rgba(23, 20, 17, 0.03), 0 18px 42px -24px rgba(32, 24, 10, 0.14);
+}
+
+.dark .panel-card {
+  box-shadow: 0 16px 40px -18px rgba(0, 0, 0, 0.72);
+}
+
+.surface-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.luxury-hairline {
+  border: 1px solid rgba(184, 138, 59, 0.32);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.65);
+}
+
+.dark .luxury-hairline {
+  border: 1px solid rgba(214, 177, 98, 0.3);
+  box-shadow: none;
+}
+
+/* Burnished Champagne Gold Primary CTA (overrides cobalt-gradient cleanly app-wide) */
+.gold-gradient,
+.cobalt-gradient {
+  background: linear-gradient(135deg, #d8b56b 0%, #b88a3b 52%, #926620 100%);
+  color: #ffffff;
+  box-shadow: 0 8px 22px -8px rgba(146, 102, 32, 0.45);
+}
+
+.gold-gradient:hover,
+.cobalt-gradient:hover {
+  background: linear-gradient(135deg, #dfc07c 0%, #c09345 52%, #9c6e26 100%);
+}
+
+/* Onyx + Gold VIP Membership Card */
+.pro-gradient,
+.obsidian-gold-card {
+  background: linear-gradient(145deg, #241f19 0%, #14110e 58%, #2e2414 100%);
+  border: 1px solid rgba(214, 177, 98, 0.38);
+  box-shadow: 0 14px 32px -14px rgba(23, 20, 17, 0.5);
+}
+
+.gold-text-gradient {
+  background: linear-gradient(135deg, #cfa754 0%, #9a6f26 60%, #7b561b 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.glass-panel {
+  background: rgba(255, 253, 249, 0.94);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid #e6dbc2;
+}
+
+.dark .glass-panel {
+  background: rgba(20, 17, 14, 0.9);
+  border: 1px solid rgba(214, 177, 98, 0.24);
+}
+
+/* Luxury Ivory-to-White Input */
+.app-input {
+  background-color: #fcfaf5;
+  border: 1px solid #ddd0b5;
+  color: #171411;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+.app-input::placeholder {
+  color: #9e927f;
+}
+
+.app-input:focus {
+  outline: none;
+  border-color: #b88a3b;
+  box-shadow: 0 0 0 3px rgba(184, 138, 59, 0.16);
+  background-color: #ffffff;
+}
+
+.dark .app-input {
+  background-color: rgba(13, 11, 9, 0.72);
+  border-color: rgba(214, 177, 98, 0.22);
+  color: #faf5e8;
+}
+
+.dark .app-input:focus {
+  border-color: #d6b162;
+  background-color: #14110e;
+}
+
+/* Ornate thin gold top architectural bar */
+.gilded-top-rule {
+  height: 3px;
+  background: linear-gradient(90deg, #f3e6c5 0%, #c89d4c 28%, #9a6f26 50%, #c89d4c 72%, #f3e6c5 100%);
+}
+
+/* Refined Metallic Indian License Plate */
+.ind-plate {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1.5px solid #c9b58a;
+  background: #ffffff;
+  color: #171411;
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 700;
+  box-shadow: 0 4px 12px rgba(23, 20, 17, 0.08);
+}
+
+.ind-plate-ev {
+  background: #15803d;
+  color: #ffffff;
+  border-color: #166534;
+}
+
+.ind-plate-commercial {
+  background: #eab308;
+  color: #171411;
+  border-color: #a16207;
+}
+
+/* Brushed Gold Showroom Turntable Ring */
+.turntable-ring {
+  border-radius: 9999px;
+  border: 1.5px dashed rgba(184, 138, 59, 0.48);
+  box-shadow:
+    inset 0 0 48px rgba(184, 138, 59, 0.12),
+    0 0 28px rgba(184, 138, 59, 0.1);
+}
+
+/* Warm Gold Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(184, 138, 59, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(154, 111, 38, 0.5);
+}
+
+/* Leaflet map warm ivory container */
+.leaflet-container {
+  background: #f4efe4 !important;
+  font-family: 'Plus Jakarta Sans', 'Inter', system-ui, sans-serif !important;
+}
+
+.dark .leaflet-container {
+  background: #14110e !important;
+}

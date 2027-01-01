@@ -1,0 +1,1210 @@
+rules_version = '2';
+
+// =============================================================================
+// AutoScan AI — Cloud Firestore Security Rules (Prototype)
+// =============================================================================
+//
+// WARNING: Prototype Security Rules — review, test with the Firebase Emulator
+// Suite (allow/deny unit tests), and harden before broad production rollout.
+//
+// Aligned with:
+//   - src/types/index.ts
+//   - src/services/db.ts
+//
+// Trusted Authority & Timestamp Conventions:
+//   - Adjuster privilege is derived ONLY from Firebase Auth custom claims:
+//       request.auth.token.role == 'adjuster'
+//       OR request.auth.token.adjuster == true
+//   - Never trust client-supplied Firestore fields (e.g., users/{uid}.role)
+//     for authorization decisions.
+//   - Top-level lifecycle timestamps (createdAt, updatedAt, reviewedAt,
+//     uploadedAt, cancelledAt) MUST use Firestore serverTimestamp().
+//     Nested timestamps inside arrays/maps (e.g., timeline[].timestamp,
+//     capturedAt, analyzedAt, occurredAt) use ISO date strings (<= 40 chars)
+//     or Timestamp.
+//   - Photos/documents MUST be stored in Firebase Storage (http(s) URLs only,
+//     never data:/base64 blobs like previewDataUrl or elaDataUrl).
+//
+// =============================================================================
+// Assumed Data Model (matches src/types/index.ts)
+// =============================================================================
+//
+// users/{uid} (UserProfile)
+//   Access: Owner read/create/update (delete disabled); Adjuster read only
+//   Fields: uid, displayName, email, phone, age?, address, city, state,
+//           licenseNumber, emergencyContact, role ('owner' forced on create,
+//           immutable), onboardingComplete, activeVehicleId?, photoURL?,
+//           theme? ('dark'|'light'|'system'), createdAt (ts), updatedAt (ts)
+//
+// users/{uid}/vehicles/{vehicleId} (Vehicle)
+//   Access: Owner read/write (parent users/{uid} required on create); Adjuster read
+//   Fields: id, ownerId, vehicleType ('car'|'bike'|'lorry'|'ev'|'auto'),
+//           make, model, variant, year (1950..2030),
+//           fuelType ('Petrol'|'Diesel'|'Electric'|'CNG'|'Hybrid'),
+//           plateNumber, vinLast6, color, odometerKm, rcExpiry, pucExpiry,
+//           policy (InsurancePolicy map), baselinePhotos (list<=12 StoredPhoto),
+//           createdAt (ts), updatedAt (ts)
+//
+// users/{uid}/documents/{docId} (VaultDocument)
+//   Access: Owner read/write (parent users/{uid} required on create); Adjuster read
+//   Fields: id, ownerId, docType ('RC Book'|'Driving License'|'Insurance Policy'|
+//           'PUC Certificate'|'FIR Copy'|'KYC (Aadhaar/PAN)'|'Invoice'),
+//           title, number?, expiryDate?, url (http(s)), storagePath? (scoped),
+//           uploadedAt (ts, immutable)
+//
+// users/{uid}/drafts/{draftId} (AssessmentDraft)
+//   Access: Strictly owner read/create/update/delete (adjusters denied)
+//   Fields: id, ownerId, vehicleId, step (1|2|3), title,
+//           uploadedPhotos (list<=12 StoredPhoto), crashSite?, authenticity?,
+//           damageItems (list<=15 DamagedPartItem), selectedMechanic?,
+//           updatedAt (ts)
+//
+// users/{uid}/orders/{orderId} (PartsOrder)
+//   Access: Owner read/create/cancel-only update (delete disabled); Adjuster read
+//   Fields: id, ownerId, claimId?, items (list 1..20), subtotalInr, gstInr,
+//           shippingInr, totalInr, deliveryMode ('home'|'mechanic'),
+//           deliveryAddress, mechanicName?,
+//           status ('placed'|'confirmed' on create; owner may only -> 'cancelled'),
+//           cancellationReason?, cancelledAt? (ts), createdAt (ts), updatedAt? (ts)
+//
+// users/{uid}/bookings/{bookingId} (MechanicBooking)
+//   Access: Owner read/create/restricted-update/delete (unless 'completed');
+//           Adjuster read
+//   Fields: id, ownerId, claimId?, vehiclePlate, vehicleLabel,
+//           mechanic (MechanicShop), slotDate, slotTime, towingNeeded,
+//           attachedDamageSummary?, estimatedQuoteInr?,
+//           status ('requested'|'confirmed' on create; owner cannot set
+//           'in_service'|'completed' or revive 'cancelled'|'completed'),
+//           cancellationReason?, cancelledAt? (ts), createdAt (ts), updatedAt? (ts)
+//
+// claims/{claimId} (ClaimRecord)
+//   Access:
+//     - Read: claim owner (ownerId == auth.uid) OR adjuster
+//     - Create: ownerId == auth.uid, owned vehicleId exists, optional owned
+//       linkedOrderId, status in pre-review create set, no adjuster-only fields
+//     - Update (owner, pre-review): only uploadedPhotos, crashSite,
+//       selectedMechanic, linkedOrderId, notes, status (unchanged or
+//       'rescan_requested' -> 'submitted'|'flagged'), updatedAt
+//     - Update (owner, approved): ONLY linkedOrderId (must exist under owner)
+//       and updatedAt
+//     - Update (adjuster): ONLY status, adjusterDecision, adjusterNotes,
+//       timeline, reviewedBy, reviewedAt, updatedAt
+//     - Delete: disabled (audit trail)
+//
+// photoHashes/{hashId} (non-PII anti-fraud perceptual hash registry)
+//   Access: Get (authenticated), List (adjuster only), Create (ownerId == auth.uid,
+//           owned vehicleId, non-zero hex dHash), Update/Delete disabled
+//   Fields: dHash, ownerId, vehicleId, claimId (optional/empty), kind ('baseline'|'claim'),
+//           createdAt (ts)
+//
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Core Auth & Ownership Helpers
+    // =========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Trusted authority strictly from Firebase Auth custom claims
+    function isAdjuster() {
+      return isAuthenticated() && (
+        request.auth.token.get('role', '') == 'adjuster' ||
+        request.auth.token.get('adjuster', false) == true
+      );
+    }
+
+    function hasParentUser(uid) {
+      return existsAfter(/databases/$(database)/documents/users/$(uid));
+    }
+
+    function isSafeDocId(id) {
+      return id is string &&
+        id.size() > 0 &&
+        id.size() <= 128 &&
+        !id.matches('.*[/\\\\].*');
+    }
+
+    function ownsVehicle(uid, vehicleId) {
+      return isSafeDocId(vehicleId) &&
+        existsAfter(/databases/$(database)/documents/users/$(uid)/vehicles/$(vehicleId));
+    }
+
+    function ownsOrder(uid, orderId) {
+      return isSafeDocId(orderId) &&
+        existsAfter(/databases/$(database)/documents/users/$(uid)/orders/$(orderId));
+    }
+
+    function isAdjusterActorMatch(val) {
+      return val is string && val.size() > 0 && val.size() <= 128 && (
+        val == request.auth.uid ||
+        (request.auth.token.get('email', '') != '' &&
+          val == request.auth.token.get('email', '')) ||
+        (request.auth.token.get('name', '') != '' &&
+          val == request.auth.token.get('name', ''))
+      );
+    }
+
+    // =========================================================================
+    // Primitive Type, Format & Size Helpers
+    // =========================================================================
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isValidOptionalInt(data, field, minVal, maxVal) {
+      return !(field in data) ||
+        (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidNumber(val, minVal, maxVal) {
+      return val is number && val >= minVal && val <= maxVal;
+    }
+
+    function isValidOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data) || isValidNumber(data[field], minVal, maxVal);
+    }
+
+    function isValidDateOrTimestamp(val) {
+      return val is timestamp || isValidString(val, 0, 40);
+    }
+
+    function isValidOptionalDateOrTimestamp(data, field) {
+      return !(field in data) || isValidDateOrTimestamp(data[field]);
+    }
+
+    function isRecent(ts) {
+      return ts is timestamp &&
+        ts > request.time - duration.value(5, 'm') &&
+        ts <= request.time;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidPhone(phone) {
+      return phone is string &&
+        phone.size() <= 25 &&
+        (phone == '' || phone.matches("^\\+?[0-9\\s().-]{6,25}$"));
+    }
+
+    // Allows https:// (and http:// for local Firebase emulator); rejects data:/javascript:/blob:
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() >= 10 &&
+        url.size() <= 2048 &&
+        url.matches("^https?://[a-zA-Z0-9.-]+(:[0-9]{1,5})?([/?#][^\\s]*)?$");
+    }
+
+    // Ensures a Storage path is strictly scoped under users/{ownerId}/ without traversal
+    function isScopedPath(path, ownerId) {
+      return path is string &&
+        path.size() > 0 &&
+        path.size() <= 512 &&
+        !path.matches(".*\\\\.*") &&
+        !path.matches(".*%2[eEfF].*") &&
+        path.split('/').size() >= 3 &&
+        path.split('/')[0] == 'users' &&
+        path.split('/')[1] == ownerId &&
+        !('..' in path.split('/')) &&
+        !('.' in path.split('/')) &&
+        !('' in path.split('/'));
+    }
+
+    function isValidHexHash(hash) {
+      return hash is string && hash.matches("^[0-9a-fA-F]{8,64}$");
+    }
+
+    function isValidRgbTuple(rgb) {
+      return rgb is list && rgb.size() == 3 &&
+        isValidNumber(rgb[0], 0, 255) &&
+        isValidNumber(rgb[1], 0, 255) &&
+        isValidNumber(rgb[2], 0, 255);
+    }
+
+    function isValidStringList8(items, maxItemLen) {
+      return items is list && items.size() <= 8 &&
+        (items.size() <= 0 || isValidString(items[0], 0, maxItemLen)) &&
+        (items.size() <= 1 || isValidString(items[1], 0, maxItemLen)) &&
+        (items.size() <= 2 || isValidString(items[2], 0, maxItemLen)) &&
+        (items.size() <= 3 || isValidString(items[3], 0, maxItemLen)) &&
+        (items.size() <= 4 || isValidString(items[4], 0, maxItemLen)) &&
+        (items.size() <= 5 || isValidString(items[5], 0, maxItemLen)) &&
+        (items.size() <= 6 || isValidString(items[6], 0, maxItemLen)) &&
+        (items.size() <= 7 || isValidString(items[7], 0, maxItemLen));
+    }
+
+    function isValidStringList15(items, maxItemLen) {
+      return items is list && items.size() <= 15 &&
+        (items.size() <= 0 || isValidString(items[0], 0, maxItemLen)) &&
+        (items.size() <= 1 || isValidString(items[1], 0, maxItemLen)) &&
+        (items.size() <= 2 || isValidString(items[2], 0, maxItemLen)) &&
+        (items.size() <= 3 || isValidString(items[3], 0, maxItemLen)) &&
+        (items.size() <= 4 || isValidString(items[4], 0, maxItemLen)) &&
+        (items.size() <= 5 || isValidString(items[5], 0, maxItemLen)) &&
+        (items.size() <= 6 || isValidString(items[6], 0, maxItemLen)) &&
+        (items.size() <= 7 || isValidString(items[7], 0, maxItemLen)) &&
+        (items.size() <= 8 || isValidString(items[8], 0, maxItemLen)) &&
+        (items.size() <= 9 || isValidString(items[9], 0, maxItemLen)) &&
+        (items.size() <= 10 || isValidString(items[10], 0, maxItemLen)) &&
+        (items.size() <= 11 || isValidString(items[11], 0, maxItemLen)) &&
+        (items.size() <= 12 || isValidString(items[12], 0, maxItemLen)) &&
+        (items.size() <= 13 || isValidString(items[13], 0, maxItemLen)) &&
+        (items.size() <= 14 || isValidString(items[14], 0, maxItemLen));
+    }
+
+    function isValidHashList12(items) {
+      return items is list && items.size() <= 12 &&
+        (items.size() <= 0 || isValidString(items[0], 0, 64)) &&
+        (items.size() <= 1 || isValidString(items[1], 0, 64)) &&
+        (items.size() <= 2 || isValidString(items[2], 0, 64)) &&
+        (items.size() <= 3 || isValidString(items[3], 0, 64)) &&
+        (items.size() <= 4 || isValidString(items[4], 0, 64)) &&
+        (items.size() <= 5 || isValidString(items[5], 0, 64)) &&
+        (items.size() <= 6 || isValidString(items[6], 0, 64)) &&
+        (items.size() <= 7 || isValidString(items[7], 0, 64)) &&
+        (items.size() <= 8 || isValidString(items[8], 0, 64)) &&
+        (items.size() <= 9 || isValidString(items[9], 0, 64)) &&
+        (items.size() <= 10 || isValidString(items[10], 0, 64)) &&
+        (items.size() <= 11 || isValidString(items[11], 0, 64));
+    }
+
+    function isValidVehicleTypeList5(items) {
+      let allowed = ['car', 'bike', 'lorry', 'ev', 'auto'];
+      return items is list && items.size() <= 5 &&
+        (items.size() <= 0 || items[0] in allowed) &&
+        (items.size() <= 1 || items[1] in allowed) &&
+        (items.size() <= 2 || items[2] in allowed) &&
+        (items.size() <= 3 || items[3] in allowed) &&
+        (items.size() <= 4 || items[4] in allowed);
+    }
+
+    // =========================================================================
+    // Shared Nested Model Validators (matches src/types/index.ts)
+    // =========================================================================
+
+    function isValidInsurancePolicy(p) {
+      return p is map &&
+        hasOnlyAllowedFields(p, [
+          'insurer', 'policyNumber', 'policyType', 'idv', 'deductible',
+          'ncbPercent', 'validFrom', 'validTo', 'roadsideAssistance',
+          'engineProtect', 'zeroDepAddOn', 'claimRatioPercent'
+        ]) &&
+        hasRequiredFields(p, [
+          'insurer', 'policyNumber', 'policyType', 'idv', 'deductible',
+          'ncbPercent', 'validFrom', 'validTo', 'roadsideAssistance'
+        ]) &&
+        isValidString(p.insurer, 1, 120) &&
+        isValidString(p.policyNumber, 1, 64) &&
+        p.policyType in ['Comprehensive', 'Zero-Dep', 'Third-Party'] &&
+        isValidNumber(p.idv, 0, 100000000) &&
+        isValidNumber(p.deductible, 0, 5000000) &&
+        isValidNumber(p.ncbPercent, 0, 100) &&
+        isValidDateOrTimestamp(p.validFrom) &&
+        isValidDateOrTimestamp(p.validTo) &&
+        p.roadsideAssistance is bool &&
+        isValidOptionalBool(p, 'engineProtect') &&
+        isValidOptionalBool(p, 'zeroDepAddOn') &&
+        isValidOptionalNumber(p, 'claimRatioPercent', 0, 100);
+    }
+
+    function isValidPhotoMetadata(m) {
+      return m is map &&
+        hasOnlyAllowedFields(m, [
+          'dateTimeOriginal', 'make', 'model', 'software',
+          'gpsLat', 'gpsLng', 'width', 'height', 'fileSize',
+          'mimeType', 'editedSoftwareDetected', 'suspiciousFlags'
+        ]) &&
+        isValidOptionalString(m, 'dateTimeOriginal', 0, 64) &&
+        isValidOptionalString(m, 'make', 0, 80) &&
+        isValidOptionalString(m, 'model', 0, 120) &&
+        isValidOptionalString(m, 'software', 0, 120) &&
+        isValidOptionalNumber(m, 'gpsLat', -90, 90) &&
+        isValidOptionalNumber(m, 'gpsLng', -180, 180) &&
+        isValidOptionalInt(m, 'width', 0, 20000) &&
+        isValidOptionalInt(m, 'height', 0, 20000) &&
+        isValidOptionalInt(m, 'fileSize', 0, 52428800) &&
+        isValidOptionalString(m, 'mimeType', 0, 80) &&
+        isValidOptionalBool(m, 'editedSoftwareDetected') &&
+        (!('suspiciousFlags' in m) || isValidStringList8(m.suspiciousFlags, 120));
+    }
+
+    // StoredPhoto — explicitly forbids elaDataUrl / previewDataUrl (no base64 blobs)
+    function isValidStoredPhoto(photo, ownerId) {
+      return photo is map &&
+        hasOnlyAllowedFields(photo, [
+          'id', 'url', 'storagePath', 'angle', 'dHash', 'averageRgb',
+          'capturedAt', 'source', 'metadata', 'elaScore'
+        ]) &&
+        hasRequiredFields(photo, ['id', 'url', 'angle', 'dHash', 'capturedAt', 'source']) &&
+        isValidString(photo.id, 1, 128) &&
+        isValidUrl(photo.url) &&
+        (!('storagePath' in photo) || photo.storagePath == '' || isScopedPath(photo.storagePath, ownerId)) &&
+        isValidString(photo.angle, 1, 40) &&
+        photo.dHash is string && photo.dHash.matches("^[0-9a-fA-F]{0,64}$") &&
+        (!('averageRgb' in photo) || isValidRgbTuple(photo.averageRgb)) &&
+        isValidDateOrTimestamp(photo.capturedAt) &&
+        photo.source in ['upload', 'live_camera'] &&
+        (!('metadata' in photo) || isValidPhotoMetadata(photo.metadata)) &&
+        isValidOptionalNumber(photo, 'elaScore', 0, 100);
+    }
+
+    function isValidStoredPhotoList(photos, ownerId) {
+      return photos is list && photos.size() <= 10 &&
+        (photos.size() <= 0 || isValidStoredPhoto(photos[0], ownerId)) &&
+        (photos.size() <= 1 || isValidStoredPhoto(photos[1], ownerId)) &&
+        (photos.size() <= 2 || isValidStoredPhoto(photos[2], ownerId)) &&
+        (photos.size() <= 3 || isValidStoredPhoto(photos[3], ownerId)) &&
+        (photos.size() <= 4 || isValidStoredPhoto(photos[4], ownerId)) &&
+        (photos.size() <= 5 || isValidStoredPhoto(photos[5], ownerId)) &&
+        (photos.size() <= 6 || isValidStoredPhoto(photos[6], ownerId)) &&
+        (photos.size() <= 7 || isValidStoredPhoto(photos[7], ownerId)) &&
+        (photos.size() <= 8 || isValidStoredPhoto(photos[8], ownerId)) &&
+        (photos.size() <= 9 || isValidStoredPhoto(photos[9], ownerId));
+    }
+
+    function isValidCrashSite(site) {
+      return site is map &&
+        hasOnlyAllowedFields(site, [
+          'lat', 'lng', 'address', 'occurredAt', 'weather',
+          'description', 'firNumber', 'policeStation', 'towingRequested'
+        ]) &&
+        hasRequiredFields(site, ['lat', 'lng', 'address', 'occurredAt', 'weather', 'description']) &&
+        isValidNumber(site.lat, -90, 90) &&
+        isValidNumber(site.lng, -180, 180) &&
+        isValidString(site.address, 0, 300) &&
+        isValidDateOrTimestamp(site.occurredAt) &&
+        isValidString(site.weather, 0, 80) &&
+        isValidString(site.description, 0, 2000) &&
+        isValidOptionalString(site, 'firNumber', 0, 64) &&
+        isValidOptionalString(site, 'policeStation', 0, 160) &&
+        isValidOptionalBool(site, 'towingRequested');
+    }
+
+    function isValidMechanicShop(mech) {
+      return mech is map &&
+        hasOnlyAllowedFields(mech, [
+          'id', 'name', 'address', 'city', 'lat', 'lng', 'distanceKm',
+          'rating', 'reviewCount', 'phone', 'isCashlessPartner',
+          'insurersSupported', 'vehicleTypes', 'evCertified', 'towing24x7',
+          'openNow', 'waitTimeMins', 'avgTurnaroundDays',
+          'laborRatePerHrInr', 'specializations', 'source'
+        ]) &&
+        hasRequiredFields(mech, [
+          'id', 'name', 'address', 'city', 'lat', 'lng', 'rating',
+          'reviewCount', 'phone', 'isCashlessPartner', 'insurersSupported',
+          'vehicleTypes', 'evCertified', 'towing24x7', 'openNow',
+          'waitTimeMins', 'avgTurnaroundDays', 'laborRatePerHrInr',
+          'specializations', 'source'
+        ]) &&
+        isValidString(mech.id, 1, 128) &&
+        isValidString(mech.name, 1, 160) &&
+        isValidString(mech.address, 0, 300) &&
+        isValidString(mech.city, 0, 100) &&
+        isValidNumber(mech.lat, -90, 90) &&
+        isValidNumber(mech.lng, -180, 180) &&
+        isValidOptionalNumber(mech, 'distanceKm', 0, 10000) &&
+        isValidNumber(mech.rating, 0, 5) &&
+        isValidNumber(mech.reviewCount, 0, 10000000) &&
+        isValidString(mech.phone, 0, 40) &&
+        mech.isCashlessPartner is bool &&
+        isValidStringList15(mech.insurersSupported, 80) &&
+        isValidVehicleTypeList5(mech.vehicleTypes) &&
+        mech.evCertified is bool &&
+        mech.towing24x7 is bool &&
+        mech.openNow is bool &&
+        isValidNumber(mech.waitTimeMins, 0, 10080) &&
+        isValidNumber(mech.avgTurnaroundDays, 0, 365) &&
+        isValidNumber(mech.laborRatePerHrInr, 0, 100000) &&
+        isValidStringList15(mech.specializations, 80) &&
+        mech.source in ['partner_network', 'osm_live'];
+    }
+
+    function isValidAuthCheckItem(c) {
+      return c is map &&
+        hasOnlyAllowedFields(c, ['id', 'label', 'status', 'detail', 'score']) &&
+        hasRequiredFields(c, ['id', 'label', 'status', 'detail', 'score']) &&
+        isValidString(c.id, 1, 80) &&
+        isValidString(c.label, 1, 120) &&
+        c.status in ['pass', 'warn', 'fail'] &&
+        isValidString(c.detail, 0, 500) &&
+        isValidNumber(c.score, 0, 100);
+    }
+
+    function isValidAuthChecksList(items) {
+      return items is list && items.size() <= 10 &&
+        (items.size() <= 0 || isValidAuthCheckItem(items[0])) &&
+        (items.size() <= 1 || isValidAuthCheckItem(items[1])) &&
+        (items.size() <= 2 || isValidAuthCheckItem(items[2])) &&
+        (items.size() <= 3 || isValidAuthCheckItem(items[3])) &&
+        (items.size() <= 4 || isValidAuthCheckItem(items[4])) &&
+        (items.size() <= 5 || isValidAuthCheckItem(items[5])) &&
+        (items.size() <= 6 || isValidAuthCheckItem(items[6])) &&
+        (items.size() <= 7 || isValidAuthCheckItem(items[7])) &&
+        (items.size() <= 8 || isValidAuthCheckItem(items[8])) &&
+        (items.size() <= 9 || isValidAuthCheckItem(items[9]));
+    }
+
+    function isValidAuthenticityReport(a) {
+      return a is map &&
+        hasOnlyAllowedFields(a, [
+          'overallScore', 'verdict', 'isOriginal', 'matchesRegisteredVehicle',
+          'duplicateMatchFound', 'duplicateMatchDetail',
+          'preExistingDamageDetected', 'aiGeneratedSuspected',
+          'tamperingSuspected', 'summary', 'checks', 'analyzedAt',
+          'engine', 'photoHashesChecked'
+        ]) &&
+        hasRequiredFields(a, [
+          'overallScore', 'verdict', 'isOriginal', 'matchesRegisteredVehicle',
+          'duplicateMatchFound', 'preExistingDamageDetected',
+          'aiGeneratedSuspected', 'tamperingSuspected', 'summary',
+          'checks', 'analyzedAt', 'engine', 'photoHashesChecked'
+        ]) &&
+        isValidNumber(a.overallScore, 0, 100) &&
+        a.verdict in ['verified', 'review_required', 'flagged_spam'] &&
+        a.isOriginal is bool &&
+        a.matchesRegisteredVehicle is bool &&
+        a.duplicateMatchFound is bool &&
+        isValidOptionalString(a, 'duplicateMatchDetail', 0, 500) &&
+        a.preExistingDamageDetected is bool &&
+        a.aiGeneratedSuspected is bool &&
+        a.tamperingSuspected is bool &&
+        isValidString(a.summary, 0, 2000) &&
+        isValidAuthChecksList(a.checks) &&
+        isValidDateOrTimestamp(a.analyzedAt) &&
+        a.engine in ['gemini_plus_forensics', 'local_forensics_only'] &&
+        isValidHashList12(a.photoHashesChecked);
+    }
+
+    function isValidDamageItem(d) {
+      return d is map &&
+        hasOnlyAllowedFields(d, [
+          'id', 'partId', 'partName', 'zoneGroup', 'damageTypes', 'severity',
+          'confidence', 'recommendedAction', 'selectedAction', 'selectedTier',
+          'partCostInr', 'laborCostInr', 'paintCostInr', 'subtotalInr',
+          'repairDays', 'description', 'photoUrl', 'isPreExisting'
+        ]) &&
+        hasRequiredFields(d, [
+          'id', 'partId', 'partName', 'zoneGroup', 'damageTypes', 'severity',
+          'confidence', 'recommendedAction', 'selectedAction', 'selectedTier',
+          'partCostInr', 'laborCostInr', 'paintCostInr', 'subtotalInr',
+          'repairDays', 'description'
+        ]) &&
+        isValidString(d.id, 1, 128) &&
+        isValidString(d.partId, 1, 80) &&
+        isValidString(d.partName, 1, 120) &&
+        isValidString(d.zoneGroup, 1, 80) &&
+        isValidStringList8(d.damageTypes, 60) &&
+        d.severity in ['minor', 'moderate', 'severe'] &&
+        isValidNumber(d.confidence, 0, 100) &&
+        d.recommendedAction in ['repair', 'replace', 'polish'] &&
+        d.selectedAction in ['repair', 'replace', 'polish'] &&
+        d.selectedTier in ['oem', 'aftermarket', 'refurbished'] &&
+        isValidNumber(d.partCostInr, 0, 50000000) &&
+        isValidNumber(d.laborCostInr, 0, 50000000) &&
+        isValidNumber(d.paintCostInr, 0, 50000000) &&
+        isValidNumber(d.subtotalInr, 0, 100000000) &&
+        isValidNumber(d.repairDays, 0, 365) &&
+        isValidString(d.description, 0, 1000) &&
+        (!('photoUrl' in d) || d.photoUrl == '' || isValidUrl(d.photoUrl)) &&
+        isValidOptionalBool(d, 'isPreExisting');
+    }
+
+    function isValidDamageItemList(items) {
+      return items is list && items.size() <= 12 &&
+        (items.size() <= 0 || isValidDamageItem(items[0])) &&
+        (items.size() <= 1 || isValidDamageItem(items[1])) &&
+        (items.size() <= 2 || isValidDamageItem(items[2])) &&
+        (items.size() <= 3 || isValidDamageItem(items[3])) &&
+        (items.size() <= 4 || isValidDamageItem(items[4])) &&
+        (items.size() <= 5 || isValidDamageItem(items[5])) &&
+        (items.size() <= 6 || isValidDamageItem(items[6])) &&
+        (items.size() <= 7 || isValidDamageItem(items[7])) &&
+        (items.size() <= 8 || isValidDamageItem(items[8])) &&
+        (items.size() <= 9 || isValidDamageItem(items[9])) &&
+        (items.size() <= 10 || isValidDamageItem(items[10])) &&
+        (items.size() <= 11 || isValidDamageItem(items[11]));
+    }
+
+    function isValidCostBreakdown(c) {
+      return c is map &&
+        hasOnlyAllowedFields(c, [
+          'partsTotalInr', 'laborTotalInr', 'paintTotalInr', 'subtotalInr',
+          'gstInr', 'grossTotalInr', 'depreciationInr', 'deductibleInr',
+          'insuranceCoversInr', 'outOfPocketInr', 'estimatedNcbLossInr',
+          'shouldClaimAdvice', 'shouldClaimReason', 'estimatedDays'
+        ]) &&
+        hasRequiredFields(c, [
+          'partsTotalInr', 'laborTotalInr', 'paintTotalInr', 'subtotalInr',
+          'gstInr', 'grossTotalInr', 'depreciationInr', 'deductibleInr',
+          'insuranceCoversInr', 'outOfPocketInr', 'estimatedNcbLossInr',
+          'shouldClaimAdvice', 'shouldClaimReason', 'estimatedDays'
+        ]) &&
+        isValidNumber(c.partsTotalInr, 0, 100000000) &&
+        isValidNumber(c.laborTotalInr, 0, 100000000) &&
+        isValidNumber(c.paintTotalInr, 0, 100000000) &&
+        isValidNumber(c.subtotalInr, 0, 100000000) &&
+        isValidNumber(c.gstInr, 0, 50000000) &&
+        isValidNumber(c.grossTotalInr, 0, 150000000) &&
+        isValidNumber(c.depreciationInr, 0, 100000000) &&
+        isValidNumber(c.deductibleInr, 0, 5000000) &&
+        isValidNumber(c.insuranceCoversInr, 0, 150000000) &&
+        isValidNumber(c.outOfPocketInr, 0, 150000000) &&
+        isValidNumber(c.estimatedNcbLossInr, 0, 50000000) &&
+        c.shouldClaimAdvice in ['claim', 'borderline', 'pay_yourself'] &&
+        isValidString(c.shouldClaimReason, 0, 1000) &&
+        isValidNumber(c.estimatedDays, 0, 365);
+    }
+
+    function isValidVehicleSummary(v) {
+      return v is map &&
+        hasOnlyAllowedFields(v, [
+          'vehicleType', 'make', 'model', 'year',
+          'plateNumber', 'color', 'fuelType', 'odometerKm'
+        ]) &&
+        hasRequiredFields(v, [
+          'vehicleType', 'make', 'model', 'year',
+          'plateNumber', 'color', 'fuelType', 'odometerKm'
+        ]) &&
+        v.vehicleType in ['car', 'bike', 'lorry', 'ev', 'auto'] &&
+        isValidString(v.make, 1, 60) &&
+        isValidString(v.model, 1, 80) &&
+        v.year is int && v.year >= 1950 && v.year <= 2030 &&
+        isValidString(v.plateNumber, 2, 20) &&
+        isValidString(v.color, 0, 40) &&
+        isValidString(v.fuelType, 1, 30) &&
+        isValidNumber(v.odometerKm, 0, 2000000);
+    }
+
+    function isClaimStatus(s) {
+      return s in [
+        'draft', 'authenticity_checking', 'submitted', 'flagged',
+        'pending_review', 'rescan_requested', 'approved',
+        'parts_ordered', 'in_repair', 'ready_for_pickup', 'rejected'
+      ];
+    }
+
+    function isValidTimelineEvent(t) {
+      return t is map &&
+        hasOnlyAllowedFields(t, ['status', 'label', 'timestamp', 'actor', 'note']) &&
+        hasRequiredFields(t, ['status', 'label', 'timestamp', 'actor']) &&
+        isClaimStatus(t.status) &&
+        isValidString(t.label, 1, 160) &&
+        isValidDateOrTimestamp(t.timestamp) &&
+        isValidString(t.actor, 1, 128) &&
+        isValidOptionalString(t, 'note', 0, 2000);
+    }
+
+    function isValidTimelineList5(items) {
+      return items is list && items.size() <= 5 &&
+        (items.size() <= 0 || isValidTimelineEvent(items[0])) &&
+        (items.size() <= 1 || isValidTimelineEvent(items[1])) &&
+        (items.size() <= 2 || isValidTimelineEvent(items[2])) &&
+        (items.size() <= 3 || isValidTimelineEvent(items[3])) &&
+        (items.size() <= 4 || isValidTimelineEvent(items[4]));
+    }
+
+    function isValidTimelineList25(items) {
+      return items is list && items.size() <= 25 &&
+        (items.size() <= 0 || isValidTimelineEvent(items[0])) &&
+        (items.size() <= 1 || isValidTimelineEvent(items[1])) &&
+        (items.size() <= 2 || isValidTimelineEvent(items[2])) &&
+        (items.size() <= 3 || isValidTimelineEvent(items[3])) &&
+        (items.size() <= 4 || isValidTimelineEvent(items[4])) &&
+        (items.size() <= 5 || isValidTimelineEvent(items[5])) &&
+        (items.size() <= 6 || isValidTimelineEvent(items[6])) &&
+        (items.size() <= 7 || isValidTimelineEvent(items[7])) &&
+        (items.size() <= 8 || isValidTimelineEvent(items[8])) &&
+        (items.size() <= 9 || isValidTimelineEvent(items[9])) &&
+        (items.size() <= 10 || isValidTimelineEvent(items[10])) &&
+        (items.size() <= 11 || isValidTimelineEvent(items[11])) &&
+        (items.size() <= 12 || isValidTimelineEvent(items[12])) &&
+        (items.size() <= 13 || isValidTimelineEvent(items[13])) &&
+        (items.size() <= 14 || isValidTimelineEvent(items[14])) &&
+        (items.size() <= 15 || isValidTimelineEvent(items[15])) &&
+        (items.size() <= 16 || isValidTimelineEvent(items[16])) &&
+        (items.size() <= 17 || isValidTimelineEvent(items[17])) &&
+        (items.size() <= 18 || isValidTimelineEvent(items[18])) &&
+        (items.size() <= 19 || isValidTimelineEvent(items[19])) &&
+        (items.size() <= 20 || isValidTimelineEvent(items[20])) &&
+        (items.size() <= 21 || isValidTimelineEvent(items[21])) &&
+        (items.size() <= 22 || isValidTimelineEvent(items[22])) &&
+        (items.size() <= 23 || isValidTimelineEvent(items[23])) &&
+        (items.size() <= 24 || isValidTimelineEvent(items[24]));
+    }
+
+    function isValidOrderItem(item) {
+      return item is map &&
+        hasOnlyAllowedFields(item, [
+          'productId', 'name', 'tier', 'unitPriceInr', 'quantity', 'brand'
+        ]) &&
+        hasRequiredFields(item, [
+          'productId', 'name', 'tier', 'unitPriceInr', 'quantity', 'brand'
+        ]) &&
+        isValidString(item.productId, 1, 128) &&
+        isValidString(item.name, 1, 160) &&
+        item.tier in ['oem', 'aftermarket', 'refurbished'] &&
+        isValidNumber(item.unitPriceInr, 0, 5000000) &&
+        item.quantity is int && item.quantity >= 1 && item.quantity <= 99 &&
+        isValidString(item.brand, 0, 100);
+    }
+
+    function isValidOrderItems(items) {
+      return items is list && items.size() >= 1 && items.size() <= 20 &&
+        (items.size() <= 0 || isValidOrderItem(items[0])) &&
+        (items.size() <= 1 || isValidOrderItem(items[1])) &&
+        (items.size() <= 2 || isValidOrderItem(items[2])) &&
+        (items.size() <= 3 || isValidOrderItem(items[3])) &&
+        (items.size() <= 4 || isValidOrderItem(items[4])) &&
+        (items.size() <= 5 || isValidOrderItem(items[5])) &&
+        (items.size() <= 6 || isValidOrderItem(items[6])) &&
+        (items.size() <= 7 || isValidOrderItem(items[7])) &&
+        (items.size() <= 8 || isValidOrderItem(items[8])) &&
+        (items.size() <= 9 || isValidOrderItem(items[9])) &&
+        (items.size() <= 10 || isValidOrderItem(items[10])) &&
+        (items.size() <= 11 || isValidOrderItem(items[11])) &&
+        (items.size() <= 12 || isValidOrderItem(items[12])) &&
+        (items.size() <= 13 || isValidOrderItem(items[13])) &&
+        (items.size() <= 14 || isValidOrderItem(items[14])) &&
+        (items.size() <= 15 || isValidOrderItem(items[15])) &&
+        (items.size() <= 16 || isValidOrderItem(items[16])) &&
+        (items.size() <= 17 || isValidOrderItem(items[17])) &&
+        (items.size() <= 18 || isValidOrderItem(items[18])) &&
+        (items.size() <= 19 || isValidOrderItem(items[19]));
+    }
+
+    // =========================================================================
+    // Domain Validators (called in BOTH create AND update rules)
+    // =========================================================================
+
+    function isValidUser(data, uid) {
+      return hasOnlyAllowedFields(data, [
+          'uid', 'displayName', 'email', 'phone', 'age', 'address',
+          'city', 'state', 'licenseNumber', 'emergencyContact', 'role',
+          'onboardingComplete', 'activeVehicleId', 'photoURL', 'theme',
+          'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, ['uid', 'role', 'createdAt', 'updatedAt']) &&
+        data.uid == uid &&
+        data.role in ['owner', 'adjuster'] &&
+        isValidOptionalString(data, 'displayName', 0, 100) &&
+        (!('email' in data) || data.email == '' || isValidEmail(data.email)) &&
+        (!('phone' in data) || isValidPhone(data.phone)) &&
+        isValidOptionalInt(data, 'age', 16, 120) &&
+        isValidOptionalString(data, 'address', 0, 300) &&
+        isValidOptionalString(data, 'city', 0, 100) &&
+        isValidOptionalString(data, 'state', 0, 100) &&
+        isValidOptionalString(data, 'licenseNumber', 0, 40) &&
+        isValidOptionalString(data, 'emergencyContact', 0, 200) &&
+        isValidOptionalBool(data, 'onboardingComplete') &&
+        isValidOptionalString(data, 'activeVehicleId', 0, 128) &&
+        (!('photoURL' in data) || data.photoURL == '' || isValidUrl(data.photoURL)) &&
+        (!('theme' in data) || data.theme in ['dark', 'light', 'system']) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVehicle(data, uid, vehicleId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'ownerId', 'vehicleType', 'make', 'model', 'variant',
+          'year', 'fuelType', 'plateNumber', 'vinLast6', 'color',
+          'odometerKm', 'rcExpiry', 'pucExpiry', 'policy',
+          'baselinePhotos', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'ownerId', 'vehicleType', 'make', 'model', 'year',
+          'fuelType', 'plateNumber', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == vehicleId &&
+        data.ownerId == uid &&
+        data.vehicleType in ['car', 'bike', 'lorry', 'ev', 'auto'] &&
+        isValidString(data.make, 1, 60) &&
+        isValidString(data.model, 1, 80) &&
+        isValidOptionalString(data, 'variant', 0, 80) &&
+        data.year is int && data.year >= 1950 && data.year <= 2030 &&
+        data.fuelType in [
+          'Petrol', 'Diesel', 'Electric', 'CNG', 'Hybrid',
+          'petrol', 'diesel', 'electric', 'cng', 'hybrid'
+        ] &&
+        isValidString(data.plateNumber, 2, 20) &&
+        isValidOptionalString(data, 'vinLast6', 0, 12) &&
+        isValidOptionalString(data, 'color', 0, 40) &&
+        isValidOptionalNumber(data, 'odometerKm', 0, 2000000) &&
+        isValidOptionalDateOrTimestamp(data, 'rcExpiry') &&
+        isValidOptionalDateOrTimestamp(data, 'pucExpiry') &&
+        (!('policy' in data) || isValidInsurancePolicy(data.policy)) &&
+        (!('baselinePhotos' in data) || isValidStoredPhotoList(data.baselinePhotos, uid)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDocument(data, uid, docId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'ownerId', 'docType', 'title', 'number',
+          'expiryDate', 'url', 'storagePath', 'uploadedAt'
+        ]) &&
+        hasRequiredFields(data, ['id', 'ownerId', 'docType', 'title', 'url', 'uploadedAt']) &&
+        data.id == docId &&
+        data.ownerId == uid &&
+        data.docType in [
+          'RC Book', 'Driving License', 'Insurance Policy',
+          'PUC Certificate', 'FIR Copy', 'KYC (Aadhaar/PAN)', 'Invoice'
+        ] &&
+        isValidString(data.title, 1, 140) &&
+        isValidOptionalString(data, 'number', 0, 64) &&
+        isValidOptionalDateOrTimestamp(data, 'expiryDate') &&
+        isValidUrl(data.url) &&
+        (!('storagePath' in data) || data.storagePath == '' || isScopedPath(data.storagePath, uid)) &&
+        data.uploadedAt is timestamp;
+    }
+
+    function isValidDraft(data, uid, draftId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'ownerId', 'vehicleId', 'step', 'title',
+          'uploadedPhotos', 'crashSite', 'authenticity',
+          'damageItems', 'selectedMechanic', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'ownerId', 'vehicleId', 'step', 'title',
+          'uploadedPhotos', 'damageItems', 'updatedAt'
+        ]) &&
+        data.id == draftId &&
+        data.ownerId == uid &&
+        isValidString(data.vehicleId, 1, 128) &&
+        data.step is int && data.step in [1, 2, 3] &&
+        isValidString(data.title, 0, 160) &&
+        isValidStoredPhotoList(data.uploadedPhotos, uid) &&
+        (!('crashSite' in data) || isValidCrashSite(data.crashSite)) &&
+        (!('authenticity' in data) || isValidAuthenticityReport(data.authenticity)) &&
+        isValidDamageItemList(data.damageItems) &&
+        (!('selectedMechanic' in data) || isValidMechanicShop(data.selectedMechanic)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data, uid, orderId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'ownerId', 'claimId', 'items',
+          'subtotalInr', 'gstInr', 'shippingInr', 'totalInr',
+          'deliveryMode', 'deliveryAddress', 'mechanicName',
+          'status', 'cancellationReason', 'cancelledAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'ownerId', 'items', 'subtotalInr', 'gstInr',
+          'shippingInr', 'totalInr', 'deliveryMode',
+          'deliveryAddress', 'status', 'createdAt'
+        ]) &&
+        data.id == orderId &&
+        data.ownerId == uid &&
+        isValidOptionalString(data, 'claimId', 0, 128) &&
+        isValidOrderItems(data.items) &&
+        isValidNumber(data.subtotalInr, 0, 100000000) &&
+        isValidNumber(data.gstInr, 0, 50000000) &&
+        isValidNumber(data.shippingInr, 0, 5000000) &&
+        isValidNumber(data.totalInr, 0, 150000000) &&
+        data.deliveryMode in ['home', 'mechanic'] &&
+        isValidString(data.deliveryAddress, 1, 300) &&
+        isValidOptionalString(data, 'mechanicName', 0, 160) &&
+        data.status in ['placed', 'confirmed', 'shipped', 'delivered', 'cancelled'] &&
+        isValidOptionalString(data, 'cancellationReason', 0, 500) &&
+        (!('cancelledAt' in data) || data.cancelledAt is timestamp) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidBooking(data, uid, bookingId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'ownerId', 'claimId', 'vehiclePlate', 'vehicleLabel',
+          'mechanic', 'slotDate', 'slotTime', 'towingNeeded',
+          'attachedDamageSummary', 'estimatedQuoteInr', 'status',
+          'cancellationReason', 'cancelledAt', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'ownerId', 'vehiclePlate', 'vehicleLabel', 'mechanic',
+          'slotDate', 'slotTime', 'towingNeeded', 'status', 'createdAt'
+        ]) &&
+        data.id == bookingId &&
+        data.ownerId == uid &&
+        isValidOptionalString(data, 'claimId', 0, 128) &&
+        isValidString(data.vehiclePlate, 2, 20) &&
+        isValidString(data.vehicleLabel, 1, 120) &&
+        isValidMechanicShop(data.mechanic) &&
+        isValidDateOrTimestamp(data.slotDate) &&
+        isValidString(data.slotTime, 1, 60) &&
+        data.towingNeeded is bool &&
+        isValidOptionalString(data, 'attachedDamageSummary', 0, 1000) &&
+        isValidOptionalNumber(data, 'estimatedQuoteInr', 0, 100000000) &&
+        data.status in ['requested', 'confirmed', 'in_service', 'completed', 'cancelled'] &&
+        isValidOptionalString(data, 'cancellationReason', 0, 500) &&
+        (!('cancelledAt' in data) || data.cancelledAt is timestamp) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    // Deep-validates each heavy array when creating or when that array is modified,
+    // keeping CEL evaluation safely under Firestore's 1,000-expression limit.
+    function isValidClaim(
+      data,
+      claimId,
+      checkPhotos,
+      checkDamage,
+      checkAuth,
+      checkTimeline,
+      isCreate
+    ) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'ownerId', 'ownerName', 'vehicleId', 'vehicleSummary',
+          'policySummary', 'status', 'authenticity', 'damageItems',
+          'costBreakdown', 'uploadedPhotos', 'crashSite', 'selectedMechanic',
+          'linkedOrderId', 'notes', 'adjusterDecision', 'adjusterNotes',
+          'reviewedBy', 'reviewedAt', 'timeline', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'ownerId', 'ownerName', 'vehicleId', 'vehicleSummary',
+          'policySummary', 'status', 'authenticity', 'damageItems',
+          'costBreakdown', 'uploadedPhotos', 'timeline', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == claimId &&
+        isValidString(data.ownerId, 1, 128) &&
+        isValidString(data.ownerName, 1, 100) &&
+        isValidString(data.vehicleId, 1, 128) &&
+        isValidVehicleSummary(data.vehicleSummary) &&
+        isValidInsurancePolicy(data.policySummary) &&
+        isClaimStatus(data.status) &&
+        data.authenticity is map &&
+        (!checkAuth || isValidAuthenticityReport(data.authenticity)) &&
+        data.damageItems is list && data.damageItems.size() <= 12 &&
+        (!checkDamage || isValidDamageItemList(data.damageItems)) &&
+        isValidCostBreakdown(data.costBreakdown) &&
+        data.uploadedPhotos is list && data.uploadedPhotos.size() <= 10 &&
+        (!checkPhotos || isValidStoredPhotoList(data.uploadedPhotos, data.ownerId)) &&
+        (!('crashSite' in data) || isValidCrashSite(data.crashSite)) &&
+        (!('selectedMechanic' in data) || isValidMechanicShop(data.selectedMechanic)) &&
+        isValidOptionalString(data, 'linkedOrderId', 0, 128) &&
+        isValidOptionalString(data, 'notes', 0, 2000) &&
+        (!('adjusterDecision' in data) ||
+          data.adjusterDecision in ['approved', 'rejected', 'rescan_requested']) &&
+        isValidOptionalString(data, 'adjusterNotes', 0, 2000) &&
+        isValidOptionalString(data, 'reviewedBy', 0, 128) &&
+        (!('reviewedAt' in data) || data.reviewedAt is timestamp) &&
+        data.timeline is list && data.timeline.size() <= 25 &&
+        (!checkTimeline ||
+          (isCreate ? isValidTimelineList5(data.timeline) : isValidTimelineList25(data.timeline))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPhotoHash(data) {
+      return hasOnlyAllowedFields(data, [
+          'dHash', 'ownerId', 'vehicleId', 'claimId', 'kind', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, ['dHash', 'ownerId', 'vehicleId', 'kind', 'createdAt']) &&
+        isValidHexHash(data.dHash) &&
+        data.dHash != '0000000000000000' &&
+        isValidString(data.ownerId, 1, 128) &&
+        isValidString(data.vehicleId, 1, 128) &&
+        isValidOptionalString(data, 'claimId', 0, 128) &&
+        data.kind in ['baseline', 'claim'] &&
+        data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // Business-Logic State Transition Helpers
+    // =========================================================================
+
+    function isValidOwnerBookingTransition(prevStatus, newStatus) {
+      let activeStates = ['requested', 'confirmed'];
+      return prevStatus in activeStates && (
+        newStatus == prevStatus ||
+        newStatus == 'cancelled'
+      );
+    }
+
+    function isValidOwnerClaimTransition(prevStatus, newStatus) {
+      let preReviewStates = [
+        'draft', 'authenticity_checking', 'submitted',
+        'flagged', 'pending_review', 'rescan_requested'
+      ];
+      return prevStatus in preReviewStates && (
+        newStatus == prevStatus ||
+        (prevStatus == 'rescan_requested' && newStatus in ['submitted', 'flagged'])
+      );
+    }
+
+    function isValidAdjusterClaimTransition(prevStatus, newStatus) {
+      let reviewableStates = [
+        'authenticity_checking', 'submitted', 'flagged', 'pending_review',
+        'rescan_requested', 'approved', 'rejected'
+      ];
+      let fulfillmentStates = ['approved', 'parts_ordered', 'in_repair', 'ready_for_pickup'];
+      return newStatus == prevStatus ||
+        (prevStatus in reviewableStates && newStatus in [
+          'flagged', 'pending_review', 'rescan_requested', 'approved', 'rejected'
+        ]) ||
+        (prevStatus in fulfillmentStates && newStatus in [
+          'parts_ordered', 'in_repair', 'ready_for_pickup'
+        ]);
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    // 1. User Profiles (PII strictly restricted to owner and adjuster custom claim)
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdjuster();
+
+      allow create: if isOwner(uid) &&
+        isValidUser(request.resource.data, uid) &&
+        request.resource.data.role == 'owner' &&
+        isRecent(request.resource.data.createdAt) &&
+        isRecent(request.resource.data.updatedAt);
+
+      allow update: if isOwner(uid) &&
+        isValidUser(request.resource.data, uid) &&
+        areImmutableFieldsUnchanged(['uid', 'role', 'createdAt']) &&
+        request.resource.data.role == resource.data.role &&
+        isRecent(request.resource.data.updatedAt);
+
+      // Preserve audit integrity and prevent orphaned subcollections
+      allow delete: if false;
+
+      // 2. User Vehicles
+      match /vehicles/{vehicleId} {
+        allow read: if isOwner(uid) || isAdjuster();
+
+        allow create: if isOwner(uid) &&
+          hasParentUser(uid) &&
+          isValidVehicle(request.resource.data, uid, vehicleId) &&
+          isRecent(request.resource.data.createdAt) &&
+          isRecent(request.resource.data.updatedAt);
+
+        allow update: if isOwner(uid) &&
+          isValidVehicle(request.resource.data, uid, vehicleId) &&
+          areImmutableFieldsUnchanged(['id', 'ownerId', 'createdAt']) &&
+          isRecent(request.resource.data.updatedAt);
+
+        allow delete: if isOwner(uid);
+      }
+
+      // 3. Document Vault (RC, DL, Insurance Policy, PUC, FIR, KYC, Invoice)
+      match /documents/{docId} {
+        allow read: if isOwner(uid) || isAdjuster();
+
+        allow create: if isOwner(uid) &&
+          hasParentUser(uid) &&
+          isValidDocument(request.resource.data, uid, docId) &&
+          isRecent(request.resource.data.uploadedAt);
+
+        allow update: if isOwner(uid) &&
+          isValidDocument(request.resource.data, uid, docId) &&
+          areImmutableFieldsUnchanged(['id', 'ownerId', 'uploadedAt']);
+
+        allow delete: if isOwner(uid);
+      }
+
+      // 4. Private Assessment Drafts (strictly owner-only; adjusters denied)
+      match /drafts/{draftId} {
+        allow read: if isOwner(uid);
+
+        allow create: if isOwner(uid) &&
+          hasParentUser(uid) &&
+          isValidDraft(request.resource.data, uid, draftId) &&
+          isRecent(request.resource.data.updatedAt);
+
+        allow update: if isOwner(uid) &&
+          isValidDraft(request.resource.data, uid, draftId) &&
+          areImmutableFieldsUnchanged(['id', 'ownerId']) &&
+          isRecent(request.resource.data.updatedAt);
+
+        allow delete: if isOwner(uid);
+      }
+
+      // 5. Spare Parts Orders (owner create + cancel-only update; adjuster read)
+      match /orders/{orderId} {
+        allow read: if isOwner(uid) || isAdjuster();
+
+        allow create: if isOwner(uid) &&
+          hasParentUser(uid) &&
+          isValidOrder(request.resource.data, uid, orderId) &&
+          request.resource.data.status in ['placed', 'confirmed'] &&
+          isRecent(request.resource.data.createdAt) &&
+          (!('updatedAt' in request.resource.data) ||
+            isRecent(request.resource.data.updatedAt));
+
+        allow update: if isOwner(uid) &&
+          isValidOrder(request.resource.data, uid, orderId) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'cancellationReason', 'cancelledAt', 'updatedAt'
+          ]) &&
+          resource.data.status in ['placed', 'confirmed'] &&
+          request.resource.data.status == 'cancelled' &&
+          (!('cancelledAt' in request.resource.data) ||
+            isRecent(request.resource.data.cancelledAt)) &&
+          (!('updatedAt' in request.resource.data) ||
+            isRecent(request.resource.data.updatedAt));
+
+        // Orders are financial/claim-linked records; cancel instead of deleting
+        allow delete: if false;
+      }
+
+      // 6. Mechanic Bookings
+      match /bookings/{bookingId} {
+        allow read: if isOwner(uid) || isAdjuster();
+
+        allow create: if isOwner(uid) &&
+          hasParentUser(uid) &&
+          isValidBooking(request.resource.data, uid, bookingId) &&
+          request.resource.data.status in ['requested', 'confirmed'] &&
+          isRecent(request.resource.data.createdAt) &&
+          (!('updatedAt' in request.resource.data) ||
+            isRecent(request.resource.data.updatedAt));
+
+        allow update: if isOwner(uid) &&
+          isValidBooking(request.resource.data, uid, bookingId) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'slotDate', 'slotTime', 'towingNeeded', 'attachedDamageSummary',
+            'mechanic', 'status', 'cancellationReason', 'cancelledAt', 'updatedAt'
+          ]) &&
+          isValidOwnerBookingTransition(resource.data.status, request.resource.data.status) &&
+          (!('cancelledAt' in request.resource.data) ||
+            isRecent(request.resource.data.cancelledAt)) &&
+          (!('updatedAt' in request.resource.data) ||
+            isRecent(request.resource.data.updatedAt));
+
+        // Protect completed repair bookings from deletion
+        allow delete: if isOwner(uid) && resource.data.status != 'completed';
+      }
+    }
+
+    // 7. Insurance Claims
+    match /claims/{claimId} {
+      allow read: if isAdjuster() ||
+        (isAuthenticated() && resource.data.ownerId == request.auth.uid);
+
+      allow create: if isAuthenticated() &&
+        request.resource.data.ownerId == request.auth.uid &&
+        isValidClaim(request.resource.data, claimId, true, true, true, true, true) &&
+        request.resource.data.status in [
+          'authenticity_checking', 'submitted', 'flagged',
+          'pending_review', 'draft'
+        ] &&
+        !request.resource.data.keys().hasAny([
+          'adjusterDecision', 'adjusterNotes', 'reviewedBy', 'reviewedAt'
+        ]) &&
+        ownsVehicle(request.auth.uid, request.resource.data.vehicleId) &&
+        (!('linkedOrderId' in request.resource.data) ||
+          request.resource.data.linkedOrderId == '' ||
+          ownsOrder(request.auth.uid, request.resource.data.linkedOrderId)) &&
+        isRecent(request.resource.data.createdAt) &&
+        isRecent(request.resource.data.updatedAt);
+
+      allow update: if isAuthenticated() &&
+        (resource.data.ownerId == request.auth.uid || isAdjuster()) &&
+        areImmutableFieldsUnchanged(['id', 'ownerId', 'vehicleId', 'createdAt']) &&
+        isRecent(request.resource.data.updatedAt) &&
+        isValidClaim(
+          request.resource.data,
+          claimId,
+          request.resource.data.diff(resource.data).affectedKeys().hasAny(['uploadedPhotos']),
+          request.resource.data.diff(resource.data).affectedKeys().hasAny(['damageItems']),
+          request.resource.data.diff(resource.data).affectedKeys().hasAny(['authenticity']),
+          request.resource.data.diff(resource.data).affectedKeys().hasAny(['timeline']),
+          false
+        ) &&
+        (
+          // Owner pre-review update (disjoint from adjuster review fields)
+          (resource.data.ownerId == request.auth.uid &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'uploadedPhotos', 'crashSite', 'selectedMechanic',
+              'linkedOrderId', 'notes', 'status', 'updatedAt'
+            ]) &&
+            isValidOwnerClaimTransition(
+              resource.data.status,
+              request.resource.data.status
+            ) &&
+            (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['linkedOrderId']) ||
+              request.resource.data.linkedOrderId == '' ||
+              ownsOrder(request.auth.uid, request.resource.data.linkedOrderId))) ||
+          // Owner post-approval order-link only (evidence remains locked)
+          (resource.data.ownerId == request.auth.uid &&
+            resource.data.status == 'approved' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'linkedOrderId', 'updatedAt'
+            ]) &&
+            'linkedOrderId' in request.resource.data &&
+            ownsOrder(request.auth.uid, request.resource.data.linkedOrderId)) ||
+          // Adjuster review & fulfillment update (cannot alter owner-submitted evidence)
+          (isAdjuster() &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'adjusterDecision', 'adjusterNotes', 'timeline',
+              'reviewedBy', 'reviewedAt', 'updatedAt'
+            ]) &&
+            isValidAdjusterClaimTransition(
+              resource.data.status,
+              request.resource.data.status
+            ) &&
+            (!('reviewedBy' in request.resource.data) ||
+              isAdjusterActorMatch(request.resource.data.reviewedBy)) &&
+            (!('reviewedAt' in request.resource.data) ||
+              isRecent(request.resource.data.reviewedAt)))
+        );
+
+      // Claims are permanent audit records
+      allow delete: if false;
+    }
+
+    // 8. Anti-Fraud Perceptual Hash Registry (non-PII, append-only)
+    //    Authenticated users may `get` a single hash doc for duplicate checks
+    //    without being able to `list`/enumerate other users' hashes.
+    match /photoHashes/{hashId} {
+      allow get: if isAuthenticated();
+      allow list: if isAdjuster();
+
+      allow create: if isAuthenticated() &&
+        isValidPhotoHash(request.resource.data) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        ownsVehicle(request.auth.uid, request.resource.data.vehicleId) &&
+        isRecent(request.resource.data.createdAt);
+
+      allow update, delete: if false;
+    }
+
+    // 9. Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
